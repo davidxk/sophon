@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sophon-sessions"
+version = "0.1.0"
+description = "Find a past Claude Code / Codex / Cursor CLI chat by describing it, then resume it."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "davidxk" }]
+keywords = ["claude-code", "codex", "cursor", "cli", "search", "llm"]
+classifiers = [
+  "Environment :: Console",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+]
+
+[project.urls]
+Homepage = "https://github.com/davidxk/sophon"
+
+[project.scripts]
+sophon = "sophon.cli:main"
+
+[tool.setuptools]
+packages = ["sophon"]

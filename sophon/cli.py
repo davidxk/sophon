@@ -1,0 +1,348 @@
+"""sophon - find a past Claude Code / Codex / Cursor chat by description and jump into it.
+
+Pipeline (only step 2 and 4 use an LLM):
+  1. sync     wallfacer sync + incremental full-text index        (script)
+  2. plan     description -> synonyms / paths / time / dir hints  (claude -p haiku)
+  3. search   substring + regex scoring over full text            (script)
+  4. rerank   top candidates + evidence -> ordered picks + reason (claude -p sonnet)
+  5. choose   numbered list, user picks                           (script)
+  6. resume   cd <dir> && <agent resume cmd>                      (script)
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import shutil
+import sys
+import time
+import unicodedata
+from datetime import datetime
+
+from . import __version__, index, llm, search
+
+TTY = sys.stdout.isatty()
+
+
+def c(code: str, s: str) -> str:
+    return f"\033[{code}m{s}\033[0m" if TTY else s
+
+
+DIM, BOLD, CYAN, GREEN, YELLOW, RED, MAG = "2", "1", "36", "32", "33", "31", "35"
+AGENT_COLOR = {"claude-code": "38;5;173", "codex": "38;5;75", "cursor-agent": "38;5;250"}
+AGENT_SHORT = {"claude-code": "claude", "codex": "codex", "cursor-agent": "cursor"}
+
+
+def info(msg: str) -> None:
+    sys.stderr.write(c(DIM, msg) + "\n")
+
+
+# ------------------------------------------------------------------ display utils
+
+def dwidth(s: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in s)
+
+
+def trunc(s: str, w: int) -> str:
+    s = re.sub(r"\s+", " ", (s or "").replace("\ufffd", "")).strip()
+    out, n = [], 0
+    for ch in s:
+        cw = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if n + cw > w - 1:
+            out.append("…")
+            return "".join(out)
+        out.append(ch)
+        n += cw
+    return "".join(out)
+
+
+def tilde(p: str) -> str:
+    h = os.path.expanduser("~")
+    return "~" + p[len(h):] if p and p.startswith(h) else (p or "?")
+
+
+def ago(ts: int) -> str:
+    if not ts:
+        return "?"
+    d = time.time() - ts
+    if d < 3600:
+        return f"{int(d // 60)}分钟前"
+    if d < 86400:
+        return f"{int(d // 3600)}小时前"
+    if d < 86400 * 30:
+        return f"{int(d // 86400)}天前"
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+
+
+def fmt_day(ts: int) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "?"
+
+
+# ------------------------------------------------------------------ steps
+
+def sync(db, quiet: bool) -> None:
+    t0 = time.time()
+    shown = [False]
+
+    last = [0.0]
+
+    def progress(done, total, start):
+        now = time.time()
+        if not sys.stderr.isatty() or now - start < 0.8 or now - last[0] < 0.1:
+            return
+        last[0] = now
+        shown[0] = True
+        sys.stderr.write(f"\r{c(DIM, f'  建索引 {done / total * 100:5.1f}%')}")
+        sys.stderr.flush()
+
+    st = index.refresh(db, progress)
+    if shown[0]:
+        sys.stderr.write("\r" + " " * 30 + "\r")
+    if not quiet:
+        info(f"· 索引 {st['sessions']} 个会话（来源 {index.last_backend}，更新 {st['updated']}，"
+             f"{time.time() - t0:.1f}s）")
+
+
+def known_dirs(db) -> list[tuple[str, int]]:
+    return db.execute("SELECT dir, COUNT(*) FROM sessions GROUP BY dir ORDER BY 2 DESC").fetchall()
+
+
+_LITERAL = re.compile(r"[\"“'‘「`](.+?)[\"”'’」`]|([A-Za-z0-9_./~-]{3,})")
+
+
+_NOT_LITERAL = {"claude", "codex", "cursor", "cursor-agent", "agent", "chat", "session",
+                "the", "and", "with", "那个", "之前"}
+
+
+def add_literals(plan: dict, query: str) -> dict:
+    """Safety net: identifiers / quoted strings the user typed are always searched."""
+    have = {t.lower() for cc in plan.get("concepts") or [] for t in cc.get("terms") or []}
+    have |= _NOT_LITERAL
+    for m in _LITERAL.finditer(query):
+        lit = (m.group(1) or m.group(2)).strip()
+        if lit and lit.lower() not in have and not lit.isdigit():
+            plan.setdefault("concepts", []).append({"terms": [lit], "weight": 2})
+            have.add(lit.lower())
+    return plan
+
+
+def describe_plan(plan: dict) -> str:
+    parts = ["/".join(cc["terms"][:4]) for cc in plan.get("concepts") or []]
+    parts += [f"/{r}/" for r in plan.get("regex") or []]
+    extra = []
+    if plan.get("dir_hints"):
+        extra.append("目录≈" + ",".join(plan["dir_hints"]))
+    if plan.get("agents"):
+        extra.append("工具=" + ",".join(plan["agents"]))
+    if plan.get("after") or plan.get("before"):
+        extra.append(f"时间 {plan.get('after') or '…'} ~ {plan.get('before') or '…'}")
+    return " · ".join(parts) + (("  [" + "; ".join(extra) + "]") if extra else "")
+
+
+def find(db, query: str, args) -> tuple[list[dict], dict]:
+    plan = None
+    if not args.no_llm:
+        info("· 理解描述…")
+        try:
+            plan = llm.plan(query, known_dirs(db))
+        except llm.LLMError as e:
+            info(f"  ! LLM 生成搜索词失败，改用关键词：{e}")
+    if plan is None:
+        plan = search.keyword_plan(query)
+    plan["concepts"] = [cc for cc in plan.get("concepts") or []
+                        if {t.lower() for t in cc.get("terms") or []} - _NOT_LITERAL]
+    plan = add_literals(plan, query)
+    if args.agent:
+        plan["agents"] = [args.agent]
+    info("· 搜索词: " + describe_plan(plan))
+
+    cands = search.score(db, plan, limit=args.n, include_hidden=args.all)
+    for cd in cands:
+        cd["snips"] = search.snippets(db, cd["id"], plan)
+        cd["prompts"] = search.user_prompts(db, cd["id"])
+        cd["created_s"], cd["last_s"] = fmt_day(cd["created"]), fmt_day(cd["last_active"])
+        cd["reason"], cd["conf"] = "", None
+    if not cands or args.fast or args.no_llm:
+        return cands, plan
+
+    info(f"· 让 Claude 从 {len(cands)} 个候选里挑…")
+    try:
+        picks = llm.rerank(query, cands)
+    except llm.LLMError as e:
+        info(f"  ! 重排失败，按关键词得分排序：{e}")
+        return cands, plan
+    chosen, seen = [], set()
+    for p in picks:
+        cd = cands[p["n"] - 1]
+        if cd["id"] in seen:
+            continue
+        seen.add(cd["id"])
+        cd["reason"], cd["conf"] = p.get("reason", ""), p.get("confidence")
+        chosen.append(cd)
+    rest = [cd for cd in cands if cd["id"] not in seen]
+    for cd in rest:
+        cd["rest"] = True
+    return chosen + rest, plan
+
+
+def render(cands: list[dict], show_all: bool) -> list[dict]:
+    cols = shutil.get_terminal_size((100, 20)).columns
+    shown = [cd for cd in cands if show_all or not cd.get("rest")]
+    if not shown:  # LLM rejected everything: still show keyword hits
+        shown = cands
+        print(c(YELLOW, "  Claude 认为没有明确匹配；以下是关键词命中："))
+    for i, cd in enumerate(shown, 1):
+        ag = "{:<6}".format(AGENT_SHORT.get(cd["agent"], cd["agent"]))
+        when = ago(cd["last_active"])
+        when += " " * max(0, 10 - dwidth(when))
+        head = " ".join([c(BOLD, "{:>2}.".format(i)), c(AGENT_COLOR.get(cd["agent"], "0"), ag),
+                         c(DIM, when), c(CYAN, tilde(cd["dir"]))])
+        if cd.get("conf") is not None:
+            head += c(DIM, f"  {cd['conf']}%")
+        print(head)
+        print("    " + c(BOLD, trunc(cd["title"] or cd["first_prompt"] or "(无标题)", cols - 6)))
+        if cd.get("reason"):
+            print("    " + c(GREEN, "→ " + trunc(cd["reason"], cols - 8)))
+        for s in cd["snips"][:2 if cd.get("reason") else 1]:
+            print("    " + c(DIM, trunc(s, cols - 6)))
+    hidden = len(cands) - len(shown)
+    if hidden > 0:
+        print(c(DIM, f"  （另有 {hidden} 个关键词命中被 Claude 排除，输入 a 显示）"))
+    return shown
+
+
+def detail(db, cd: dict) -> None:
+    print(c(BOLD, f"\n{cd['title'] or '(无标题)'}"))
+    print(f"  工具   {cd['agent']}    id {cd['id']}")
+    print(f"  目录   {cd['dir']}" + (f"   分支 {cd['branch']}" if cd.get("branch") else ""))
+    print(f"  时间   {cd['created_s']} → {cd['last_s']}")
+    print(f"  文件   {cd['path']}")
+    if cd.get("matched"):
+        print(f"  命中   {' · '.join(cd['matched'])}  (score {cd['score']})")
+    print(c(BOLD, "  用户消息:"))
+    rows = [r[0] for r in db.execute(
+        "SELECT text FROM msgs WHERE session_id=? AND role='user' ORDER BY seq", (cd["id"],))]
+    for t in rows[:12]:
+        print("   - " + trunc(t, 150))
+    if len(rows) > 12:
+        print(c(DIM, f"   … 共 {len(rows)} 条"))
+    if cd["snips"]:
+        print(c(BOLD, "  命中片段:"))
+        for s in cd["snips"]:
+            print("   " + c(DIM, trunc(s, 200)))
+    print()
+
+
+# ------------------------------------------------------------------ resume
+
+def resume_cmd(cd: dict) -> list[str]:
+    a, sid = cd["agent"], cd["id"]
+    if a == "claude-code":
+        return ["claude", "--resume", sid]
+    if a == "codex":
+        return ["codex", "resume", sid]
+    if a == "cursor-agent":
+        exe = "cursor-agent" if shutil.which("cursor-agent") or not shutil.which("agent") else "agent"
+        return [exe, "--resume", sid]
+    return ["wallfacer", "resume", sid]  # kiro-cli etc. (only discovered via wallfacer)
+
+
+def launch(cd: dict) -> None:
+    argv = resume_cmd(cd)
+    d = cd["dir"]
+    if not d or not os.path.isdir(d):
+        print(c(RED, f"目录不存在：{d}，将在当前目录启动"))
+        d = os.getcwd()
+    line = f"cd {shlex.quote(d)} && {' '.join(shlex.quote(x) for x in argv)}"
+    print(c(MAG, "→ " + line))
+    cmd_file = os.environ.get("SOPHON_CMD_FILE")
+    if cmd_file:  # shell wrapper will eval it in the user's shell (cd persists)
+        with open(cmd_file, "w") as f:
+            f.write(line + "\n")
+        sys.exit(0)
+    if not shutil.which(argv[0]):
+        sys.exit(f"sophon: 找不到命令 {argv[0]}")
+    os.chdir(d)
+    os.execvp(argv[0], argv)
+
+
+# ------------------------------------------------------------------ main loop
+
+HELP = "编号=进入 · v编号=详情 · a=显示全部 · 直接输入=换个描述重新搜 · q=退出"
+
+
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        sys.exit(130)
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(prog="sophon", description="用自然语言找到并切换到过去的 Claude/Codex/Cursor 会话")
+    ap.add_argument("query", nargs="*", help="会话描述（不填则交互输入）")
+    ap.add_argument("-V", "--version", action="version", version=f"sophon {__version__}")
+    ap.add_argument("--no-llm", action="store_true", help="不调用 Claude，按空格分词做关键词搜索")
+    ap.add_argument("--fast", action="store_true", help="跳过 Claude 重排（只用一次 haiku）")
+    ap.add_argument("--agent", help="只看某个工具：claude-code / codex / cursor-agent")
+    ap.add_argument("--all", action="store_true", help="包括 claude -p 脚本会话和 Codex 审核子会话")
+    ap.add_argument("-n", type=int, default=15, help="候选数（默认 15）")
+    ap.add_argument("--reindex", action="store_true", help="清空并重建全文索引")
+    ap.add_argument("--print", dest="print_only", action="store_true", help="只打印命令，不启动")
+    args = ap.parse_args(argv)
+
+    try:
+        import readline  # noqa: F401  (line editing for input())
+    except ImportError:
+        pass
+
+    if args.reindex and os.path.exists(index.DB_PATH):
+        os.remove(index.DB_PATH)
+    db = index.connect()
+    sync(db, quiet=False)
+
+    query = " ".join(args.query).strip()
+    while True:
+        if not query:
+            query = ask(c(BOLD, "要找哪个会话？ ") )
+            if not query or query.lower() in ("q", "quit", "exit"):
+                return
+        cands, _ = find(db, query, args)
+        if not cands:
+            print(c(YELLOW, "没找到匹配的会话。换个说法试试（具体的文件名、命令、报错信息最有效）。"))
+            query = ""
+            continue
+        show_all = False
+        shown = render(cands, show_all)
+        while True:
+            a = ask(c(DIM, HELP) + "\n" + c(BOLD, "> "))
+            if not a:
+                continue
+            if a.lower() in ("q", "quit", "exit"):
+                return
+            if a.lower() == "a":
+                show_all = True
+                shown = render(cands, True)
+                continue
+            m = re.fullmatch(r"[vV]\s*(\d+)", a)
+            if m and 1 <= int(m.group(1)) <= len(shown):
+                detail(db, shown[int(m.group(1)) - 1])
+                continue
+            if a.isdigit():
+                if 1 <= int(a) <= len(shown):
+                    cd = shown[int(a) - 1]
+                    if args.print_only:
+                        argv_ = resume_cmd(cd)
+                        print(f"cd {shlex.quote(cd['dir'])} && {' '.join(shlex.quote(x) for x in argv_)}")
+                        return
+                    launch(cd)
+                print(c(RED, f"没有第 {a} 项"))
+                continue
+            query = a  # anything else = new description
+            break
+
+
+if __name__ == "__main__":
+    main()
