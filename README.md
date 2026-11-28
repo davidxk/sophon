@@ -67,7 +67,7 @@ Requirements: Python ≥ 3.9 (standard library only) and the [`claude`](https://
 
 ```bash
 git clone https://github.com/davidxk/sophon.git
-cd sophon && ./install.sh          # symlinks bin/sophon into ~/.local/bin
+cd sophon && ./install.sh          # bin/sophon -> ~/.local/bin, skill -> ~/.claude/skills & ~/.codex/skills
 ```
 
 or
@@ -83,6 +83,17 @@ pipx install git+https://github.com/davidxk/sophon.git
 source /path/to/sophon/shell/sophon.bash
 ```
 
+## Use it from your agent
+
+`install.sh` also links a [skill](skills/sophon/SKILL.md) into `~/.claude/skills/` and `~/.codex/skills/`. When you mention an earlier chat, for example "上次我们讨论的那个方案是什么", the agent uses the skill to run sophon non-interactively. It finds the session, reads it, and answers, or it hands you the resume command:
+
+```bash
+sophon --json "description"      # candidates as JSON: reason, confidence, evidence, resume command
+sophon --dump <id-prefix>        # the session's user/assistant messages, numbered (--tools adds tool calls)
+```
+
+The calling session is excluded from results automatically (`CLAUDE_CODE_SESSION_ID`), so it doesn't find itself.
+
 ## Usage
 
 ```
@@ -94,6 +105,9 @@ sophon [description]     ask interactively if omitted
   -n 20                  number of candidates (default 15)
   --reindex              rebuild the index from scratch
   --print                print the cd && resume command instead of running it
+  --json                 non-interactive: print candidates as JSON
+  --dump ID              print a session's indexed text (--tools to include tool calls)
+  --exclude ID           drop a session from results (repeatable)
 ```
 
 | env | default |

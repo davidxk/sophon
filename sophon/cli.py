@@ -140,6 +140,15 @@ def describe_plan(plan: dict) -> str:
     return " · ".join(parts) + (("  [" + "; ".join(extra) + "]") if extra else "")
 
 
+def excluded(args) -> tuple:
+    """Don't return the session we're being called from (it contains the query itself)."""
+    ids = list(args.exclude or [])
+    for env in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+        if os.environ.get(env):
+            ids.append(os.environ[env])
+    return tuple(ids)
+
+
 def find(db, query: str, args) -> tuple[list[dict], dict]:
     plan = None
     if not args.no_llm:
@@ -157,7 +166,7 @@ def find(db, query: str, args) -> tuple[list[dict], dict]:
         plan["agents"] = [args.agent]
     info("· 搜索词: " + describe_plan(plan))
 
-    cands = search.score(db, plan, limit=args.n, include_hidden=args.all)
+    cands = search.score(db, plan, limit=args.n, include_hidden=args.all, exclude=excluded(args))
     for cd in cands:
         cd["snips"] = search.snippets(db, cd["id"], plan)
         cd["prompts"] = search.user_prompts(db, cd["id"])
@@ -267,6 +276,46 @@ def launch(cd: dict) -> None:
     os.execvp(argv[0], argv)
 
 
+# ------------------------------------------------------------------ agent mode
+
+def as_json(cands: list[dict]) -> list[dict]:
+    out = []
+    for cd in cands:
+        argv = resume_cmd(cd)
+        out.append({
+            "id": cd["id"], "agent": cd["agent"], "dir": cd["dir"], "title": (cd["title"] or "").replace("\ufffd", ""),
+            "created": cd["created_s"], "last_active": cd["last_s"],
+            "picked": not cd.get("rest"), "confidence": cd.get("conf"), "reason": cd.get("reason") or "",
+            "matched": cd.get("matched", []), "score": cd.get("score"),
+            "prompts": cd["prompts"], "evidence": cd["snips"],
+            "resume": f"cd {shlex.quote(cd['dir'] or '.')} && {' '.join(shlex.quote(x) for x in argv)}",
+            "transcript_file": cd["path"],
+        })
+    return out
+
+
+def resolve(db, ref: str):
+    rows = db.execute("SELECT id, agent, dir, title, created, last_active, path FROM sessions "
+                      "WHERE id LIKE ? ORDER BY last_active DESC", (ref + "%",)).fetchall()
+    if len(rows) != 1:
+        sys.exit(f"sophon: '{ref}' 匹配到 {len(rows)} 个会话" + ("，请给更长的 id 前缀" if rows else ""))
+    return rows[0]
+
+
+def dump(db, ref: str, tools: bool) -> None:
+    """Print a session's indexed text (user + assistant, optionally tool calls), seq-numbered."""
+    sid, agent, d, title, created, last, path = resolve(db, ref)
+    print(f"# {title or '(无标题)'}\nid: {sid}\nagent: {agent}\ndir: {d}\n"
+          f"time: {fmt_day(created)} -> {fmt_day(last)}\nfile: {path}\n")
+    roles = ("user", "assistant", "tool") if tools else ("user", "assistant")
+    q = "SELECT seq, role, text FROM msgs WHERE session_id=? AND role IN (%s) ORDER BY seq" % \
+        ",".join("?" * len(roles))
+    for seq, role, text in db.execute(q, (sid, *roles)):
+        if role == "tool":
+            text = re.sub(r"\s+", " ", text)[:300]
+        print(f"--- [{seq}] {role}\n{text}\n")
+
+
 # ------------------------------------------------------------------ main loop
 
 HELP = "编号=进入 · v编号=详情 · a=显示全部 · 直接输入=换个描述重新搜 · q=退出"
@@ -291,6 +340,10 @@ def main(argv=None) -> None:
     ap.add_argument("-n", type=int, default=15, help="候选数（默认 15）")
     ap.add_argument("--reindex", action="store_true", help="清空并重建全文索引")
     ap.add_argument("--print", dest="print_only", action="store_true", help="只打印命令，不启动")
+    ap.add_argument("--json", action="store_true", help="非交互：输出候选 JSON（给 agent / 脚本用）")
+    ap.add_argument("--dump", metavar="ID", help="输出某个会话的索引文本（id 前缀即可）")
+    ap.add_argument("--tools", action="store_true", help="配合 --dump：也输出工具调用")
+    ap.add_argument("--exclude", action="append", metavar="ID", help="排除某个会话 id（可重复）")
     args = ap.parse_args(argv)
 
     try:
@@ -301,9 +354,20 @@ def main(argv=None) -> None:
     if args.reindex and os.path.exists(index.DB_PATH):
         os.remove(index.DB_PATH)
     db = index.connect()
-    sync(db, quiet=False)
+    sync(db, quiet=args.json or bool(args.dump))
 
+    if args.dump:
+        dump(db, args.dump, args.tools)
+        return
     query = " ".join(args.query).strip()
+    if args.json:
+        if not query:
+            sys.exit("sophon: --json 需要会话描述")
+        cands, plan = find(db, query, args)
+        import json
+        print(json.dumps({"query": query, "plan": plan, "candidates": as_json(cands)},
+                         ensure_ascii=False, indent=1))
+        return
     while True:
         if not query:
             query = ask(c(BOLD, "要找哪个会话？ ") )

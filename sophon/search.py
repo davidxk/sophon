@@ -71,12 +71,15 @@ def _compile(patterns) -> list[re.Pattern]:
     return out
 
 
-def score(db: sqlite3.Connection, plan: dict, limit: int = 15, include_hidden: bool = False) -> list[dict]:
+def score(db: sqlite3.Connection, plan: dict, limit: int = 15, include_hidden: bool = False,
+          exclude: tuple = ()) -> list[dict]:
     where = "" if include_hidden else " WHERE id NOT IN (SELECT session_id FROM files WHERE hidden=1)"
     sessions = {r[0]: dict(zip(
         ("id", "agent", "dir", "title", "first_prompt", "project", "branch", "tags",
          "created", "last_active", "path", "status"), r))
         for r in db.execute("SELECT * FROM sessions" + where)}
+    for x in exclude:
+        sessions.pop(x, None)
     n = max(len(sessions), 1)
 
     concepts = []  # list of (label, weight, {sid: {role: n}})
