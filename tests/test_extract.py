@@ -72,6 +72,30 @@ class CursorTest(unittest.TestCase):
         got = recs(index.extract_cursor_db(p))
         self.assertEqual(got, [("user", "\n修一下登录 bug\n"), ("assistant", "看了 auth.ts")])
 
+    def test_store_db_tools_and_injected(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "store.db")
+        db = sqlite3.connect(p)
+        db.execute("CREATE TABLE blobs(id TEXT PRIMARY KEY, data BLOB)")
+        rows = [
+            {"role": "user", "content": "<system_reminder>mode switched</system_reminder>"},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "先看看"},
+                {"type": "tool-call", "toolName": "Shell", "args": {"command": "rg login"}}]},
+            {"role": "tool", "content": [{"type": "tool-result", "result": {"out": "auth.ts:3"}}]},
+        ]
+        for i, r in enumerate(rows):
+            db.execute("INSERT INTO blobs VALUES(?,?)", (str(i), json.dumps(r).encode()))
+        db.commit(); db.close()
+        got = recs(index.extract_cursor_db(p))
+        self.assertEqual([r for r, _ in got], ["tool_out", "assistant", "tool", "tool_out"])
+        self.assertIn("rg login", got[2][1])
+        self.assertIn("auth.ts:3", got[3][1])
+
+    def test_cursor_store_path(self):
+        self.assertEqual(index.cursor_store("/c/chats/h/id/meta.json"), "/c/chats/h/id/store.db")
+        self.assertEqual(index.cursor_store("/c/chats/h/id/store.db"), "/c/chats/h/id/store.db")
+
 
 class SearchTest(unittest.TestCase):
     def test_scoring_prefers_user_hits_and_coverage(self):

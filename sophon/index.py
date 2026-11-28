@@ -245,6 +245,15 @@ def iter_jsonl(path: str, offset: int, agent: str, tick=None):
 
 
 _CURSOR_TAG = re.compile(r"<user_query>(.*?)</user_query>", re.S)
+# harness-injected "user" turns (mode switches, task notifications, compaction summaries…)
+_CURSOR_INJECTED = re.compile(
+    r"\s*(<(system_reminder|timestamp|system_notification|summary|cursor_commands|attached_files|"
+    r"manually_attached_skills|transcript_location|image_files)>|Briefly inform the user about the task result)")
+
+
+def cursor_store(path: str) -> str:
+    """wallfacer reports a cursor chat's meta.json; the transcript is store.db next to it."""
+    return path if path.endswith(".db") else os.path.join(os.path.dirname(path), "store.db")
 
 
 def extract_cursor_db(path: str) -> Iterator[tuple]:
@@ -282,15 +291,35 @@ def extract_cursor_db(path: str) -> Iterator[tuple]:
                 continue
             role = obj["role"]
             content = obj.get("content")
-            parts = [content] if isinstance(content, str) else [
-                c.get("text", "") for c in (content or [])
-                if isinstance(c, dict) and c.get("type") == "text"]
-            for text in parts:
+            if isinstance(content, str):
+                parts = [(role, content)]
+            else:
+                parts = []
+                for c in content or []:
+                    if not isinstance(c, dict):
+                        continue
+                    ct = c.get("type")
+                    if ct == "text":
+                        parts.append((role, c.get("text", "")))
+                    elif ct == "tool-call":
+                        parts.append(("tool", f"[{c.get('toolName')}] "
+                                      + json.dumps(c.get("args"), ensure_ascii=False)))
+                    elif ct == "tool-result":
+                        r = c.get("result")
+                        parts.append(("tool", r if isinstance(r, str)
+                                      else json.dumps(r, ensure_ascii=False)))
+            for prole, text in parts:
+                if prole == "tool" and role == "assistant":
+                    yield "tool", "", text
+                    continue
                 if role == "user":
                     q = _CURSOR_TAG.findall(text)
                     if q:
                         text = "\n".join(q)
                     elif text.lstrip().startswith("<user_info>"):
+                        continue
+                    elif _CURSOR_INJECTED.match(text):
+                        yield "tool_out", "", text
                         continue
                 yield ("tool_out" if role == "tool" else role), "", text
     db.close()
@@ -320,6 +349,9 @@ def is_hidden(path: str, agent: str) -> bool:
 def refresh(db: sqlite3.Connection, progress=None) -> dict:
     """Sync session list + incrementally index changed files."""
     sessions = discover()
+    for s in sessions:  # index & watch the transcript, not wallfacer's meta.json
+        if s["agent"] == "cursor-agent" and s["path"]:
+            s["path"] = cursor_store(s["path"])
     db.execute("DELETE FROM sessions")
     db.executemany(
         "INSERT INTO sessions VALUES(:id,:agent,:dir,:title,:first_prompt,:project,"
