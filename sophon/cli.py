@@ -257,19 +257,29 @@ def resume_cmd(cd: dict) -> list[str]:
     return ["wallfacer", "resume", sid]  # kiro-cli etc. (only discovered via wallfacer)
 
 
-def launch(cd: dict) -> None:
+def resume_line(cd: dict, back: bool) -> tuple[str, str, list[str]]:
+    """Shell line for the jump. back=True runs it in a subshell so the caller's
+    cwd is untouched when the agent exits; otherwise the cd sticks."""
     argv = resume_cmd(cd)
     d = cd["dir"]
     if not d or not os.path.isdir(d):
-        print(c(RED, f"目录不存在：{d}，将在当前目录启动"))
+        print(c(RED, f"目录不存在：{d or '(未知)'}，将在当前目录启动"))
         d = os.getcwd()
     line = f"cd {shlex.quote(d)} && {' '.join(shlex.quote(x) for x in argv)}"
-    print(c(MAG, "→ " + line))
+    return (f"({line})" if back else line), d, argv
+
+
+def launch(cd: dict, back: bool) -> None:
+    line, d, argv = resume_line(cd, back)
     cmd_file = os.environ.get("SOPHON_CMD_FILE")
-    if cmd_file:  # shell wrapper will eval it in the user's shell (cd persists)
+    note = "退出后回到当前目录" if back or not cmd_file else "退出后留在工作目录"
+    print(c(MAG, "→ " + line) + c(DIM, f"   （{note}）"))
+    if cmd_file:  # shell wrapper evals it in the user's own shell
         with open(cmd_file, "w") as f:
             f.write(line + "\n")
         sys.exit(0)
+    if not back:
+        info("  提示：要退出后留在工作目录，需要 shell 集成（source shell/sophon.bash）")
     if not shutil.which(argv[0]):
         sys.exit(f"sophon: 找不到命令 {argv[0]}")
     os.chdir(d)
@@ -340,6 +350,9 @@ def main(argv=None) -> None:
     ap.add_argument("-n", type=int, default=15, help="候选数（默认 15）")
     ap.add_argument("--reindex", action="store_true", help="清空并重建全文索引")
     ap.add_argument("--print", dest="print_only", action="store_true", help="只打印命令，不启动")
+    ap.add_argument("--after", choices=("stay", "back"),
+                    help="agent 退出后：stay=留在会话目录（需 shell 集成）/ back=回到当前目录。"
+                         "默认取环境变量 SOPHON_AFTER，未设置则为 stay")
     ap.add_argument("--json", action="store_true", help="非交互：输出候选 JSON（给 agent / 脚本用）")
     ap.add_argument("--dump", metavar="ID", help="输出某个会话的索引文本（id 前缀即可）")
     ap.add_argument("--tools", action="store_true", help="配合 --dump：也输出工具调用")
@@ -359,6 +372,10 @@ def main(argv=None) -> None:
     if args.dump:
         dump(db, args.dump, args.tools)
         return
+    after = args.after or os.environ.get("SOPHON_AFTER", "stay").strip().lower()
+    if after not in ("stay", "back"):
+        sys.exit(f"sophon: SOPHON_AFTER 只能是 stay 或 back，当前是 {after!r}")
+    back = after == "back"
     query = " ".join(args.query).strip()
     if args.json:
         if not query:
@@ -395,14 +412,13 @@ def main(argv=None) -> None:
                 detail(db, shown[int(m.group(1)) - 1])
                 continue
             if a.isdigit():
-                if 1 <= int(a) <= len(shown):
-                    cd = shown[int(a) - 1]
+                k = int(a)
+                if 1 <= k <= len(shown):
                     if args.print_only:
-                        argv_ = resume_cmd(cd)
-                        print(f"cd {shlex.quote(cd['dir'])} && {' '.join(shlex.quote(x) for x in argv_)}")
+                        print(resume_line(shown[k - 1], back)[0])
                         return
-                    launch(cd)
-                print(c(RED, f"没有第 {a} 项"))
+                    launch(shown[k - 1], back)
+                print(c(RED, f"没有第 {k} 项"))
                 continue
             query = a  # anything else = new description
             break

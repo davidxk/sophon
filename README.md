@@ -83,6 +83,17 @@ pipx install git+https://github.com/davidxk/sophon.git
 source /path/to/sophon/shell/sophon.bash
 ```
 
+### Where you end up afterwards
+
+With shell integration you choose what happens when the agent exits:
+
+| `SOPHON_AFTER` | runs | after exit |
+|---|---|---|
+| `stay` (default) | `cd <dir> && claude --resume <id>` | you're in the session's directory |
+| `back` | `(cd <dir> && claude --resume <id>)` | you're back where you ran sophon |
+
+Set it once in `~/.bash_profile` / `~/.zshrc` (`export SOPHON_AFTER=back`), or for a single run with `--after back`. Without shell integration it is always `back`.
+
 ## Use it from your agent
 
 `install.sh` also links a [skill](skills/sophon/SKILL.md) into `~/.claude/skills/` and `~/.codex/skills/`. When you mention an earlier chat, for example "上次我们讨论的那个方案是什么", the agent uses the skill to run sophon non-interactively. It finds the session, reads it, and answers, or it hands you the resume command:
@@ -105,6 +116,7 @@ sophon [description]     ask interactively if omitted
   -n 20                  number of candidates (default 15)
   --reindex              rebuild the index from scratch
   --print                print the cd && resume command instead of running it
+  --after stay|back      after the agent exits: stay in its dir / return here (default: $SOPHON_AFTER or stay)
   --json                 non-interactive: print candidates as JSON
   --dump ID              print a session's indexed text (--tools to include tool calls)
   --exclude ID           drop a session from results (repeatable)
@@ -116,6 +128,7 @@ sophon [description]     ask interactively if omitted
 | `SOPHON_RERANK_MODEL` | `sonnet` |
 | `SOPHON_HOME` (index location) | `~/.cache/sophon` |
 | `SOPHON_BACKEND` | `auto` |
+| `SOPHON_AFTER` | `stay` (or `back`) |
 
 A full search takes about 8–12 s, almost all of it the two model calls. Each search costs a fraction of a cent on haiku; the sonnet rerank adds a little more.
 
