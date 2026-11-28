@@ -372,10 +372,6 @@ def main(argv=None) -> None:
     if args.dump:
         dump(db, args.dump, args.tools)
         return
-    after = args.after or os.environ.get("SOPHON_AFTER", "stay").strip().lower()
-    if after not in ("stay", "back"):
-        sys.exit(f"sophon: SOPHON_AFTER 只能是 stay 或 back，当前是 {after!r}")
-    back = after == "back"
     query = " ".join(args.query).strip()
     if args.json:
         if not query:
@@ -385,6 +381,11 @@ def main(argv=None) -> None:
         print(json.dumps({"query": query, "plan": plan, "candidates": as_json(cands)},
                          ensure_ascii=False, indent=1))
         return
+    # only the interactive jump uses it; a bad value mustn't break --json / the skill
+    after = args.after or os.environ.get("SOPHON_AFTER", "stay").strip().lower()
+    if after not in ("stay", "back"):
+        sys.exit(f"sophon: SOPHON_AFTER 只能是 stay 或 back，当前是 {after!r}")
+    back = after == "back"
     while True:
         if not query:
             query = ask(c(BOLD, "要找哪个会话？ ") )
