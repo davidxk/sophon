@@ -92,6 +92,18 @@ class CursorTest(unittest.TestCase):
         self.assertIn("rg login", got[2][1])
         self.assertIn("auth.ts:3", got[3][1])
 
+    def test_cursor_workspace(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "store.db")
+        db = sqlite3.connect(p)
+        db.execute("CREATE TABLE blobs(id TEXT PRIMARY KEY, data BLOB)")
+        db.execute("INSERT INTO blobs VALUES(?,?)", ("0", json.dumps(
+            {"role": "user", "content": "<user_info>Workspace Path: /w/app\n</user_info>"}).encode()))
+        db.commit(); db.close()
+        from sophon import discover
+        self.assertEqual(discover.cursor_workspace(p), "/w/app")
+        self.assertEqual(discover.cursor_workspace(os.path.join(d, "missing.db")), "")
+
     def test_cursor_store_path(self):
         self.assertEqual(index.cursor_store("/c/chats/h/id/meta.json"), "/c/chats/h/id/store.db")
         self.assertEqual(index.cursor_store("/c/chats/h/id/store.db"), "/c/chats/h/id/store.db")

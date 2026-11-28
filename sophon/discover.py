@@ -196,31 +196,49 @@ def _cursor_meta(db: sqlite3.Connection) -> dict:
     return out
 
 
+def _cursor_scan(db: sqlite3.Connection, want_first: bool = True) -> tuple[str, str]:
+    """(workspace dir, first user query) from the user turns in a store.db."""
+    cwd = first = ""
+    for (data,) in db.execute("SELECT data FROM blobs"):
+        if isinstance(data, bytes):
+            if data[:1] != b"{":
+                continue
+            data = data.decode("utf-8", "ignore")
+        if '"user"' not in data:
+            continue
+        m = None if cwd else _WS_PATH.search(data)
+        if m:
+            cwd = m.group(1).strip()
+        if want_first and not first:
+            m = _QUERY.search(data)
+            if m:
+                first = m.group(1).strip()
+        if cwd and (first or not want_first):
+            break
+    return cwd, first
+
+
+def cursor_workspace(path: str) -> str:
+    """Workspace dir recorded in a cursor-agent store.db ("" if none)."""
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            return _cursor_scan(db, want_first=False)[0]
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return ""
+
+
 def cursor_sessions() -> list[dict]:
     root = os.path.join(_home("CURSOR_HOME", "~/.cursor"), "chats")
     out = []
     for path in glob.glob(os.path.join(root, "*", "*", "store.db")):
         sid = os.path.basename(os.path.dirname(path))
-        cwd = first = ""
         try:
             db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
             meta = _cursor_meta(db)
-            for (data,) in db.execute("SELECT data FROM blobs"):
-                if isinstance(data, bytes):
-                    if data[:1] != b"{":
-                        continue
-                    data = data.decode("utf-8", "ignore")
-                if '"user"' not in data:
-                    continue
-                m = None if cwd else _WS_PATH.search(data)
-                if m:
-                    cwd = m.group(1).strip()
-                if not first:
-                    m = _QUERY.search(data)
-                    if m:
-                        first = m.group(1).strip()
-                if cwd and first:
-                    break
+            cwd, first = _cursor_scan(db)
             db.close()
             mtime = int(os.path.getmtime(path))
         except (sqlite3.Error, OSError):

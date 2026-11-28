@@ -352,6 +352,9 @@ def refresh(db: sqlite3.Connection, progress=None) -> dict:
     for s in sessions:  # index & watch the transcript, not wallfacer's meta.json
         if s["agent"] == "cursor-agent" and s["path"]:
             s["path"] = cursor_store(s["path"])
+            if not s["dir"]:  # wallfacer sometimes has no dir; resume needs it
+                from .discover import cursor_workspace
+                s["dir"] = cursor_workspace(s["path"])
     db.execute("DELETE FROM sessions")
     db.executemany(
         "INSERT INTO sessions VALUES(:id,:agent,:dir,:title,:first_prompt,:project,"
